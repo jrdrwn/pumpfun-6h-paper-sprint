@@ -1,14 +1,17 @@
-// Pump.fun 6h Paper Sprint — a selective momentum bot.
+// Pump.fun 6h Paper Sprint — a picky big-money bot.
 //
-// Idea: most fresh pump.fun coins die within minutes, so the bot never chases
-// a coin blind. It watches every new curve from its CreateEvent and only buys
-// once the crowd has already proven the coin: price up >= 8% from its birth
-// price, at least 5 buy trades from at least 3 distinct buyers, and real SOL
-// reserves showing real money in. It then rides the move with a hard take
-// profit, a trailing stop, a hard stop loss and a maximum hold time, and it
-// recycles the freed slot into the next fresh coin. Small fixed size
-// (0.05 SOL) keeps every loss bounded and lets the bot cover the 20-coin
-// guardrail with room to spare.
+// Idea: almost every fresh pump.fun coin dies within minutes, and chasing
+// momentum after the crowd has already pumped it just buys the top — the
+// first version of this bot did exactly that and lost 19% on the dev window
+// (418 trades, 25% win rate, -1.65 to -1.86 SOL on every stress window).
+// So this version only buys the rare coins where real money piles in fast:
+// at least 12 SOL of real reserves, at least 10 buy trades from at least 10
+// distinct buyers, all within 600 slots of birth. It then banks the move
+// fast (take profit +30%, trailing stop -10%, hard stop -15%, max hold 3600
+// slots) instead of waiting for a +50% that almost never comes. At most 3
+// positions open at once, one fixed 0.05 SOL entry each, and never a second
+// sell while one is already pending (the harness rejects the duplicate and
+// it costs a fill).
 //
 // Everything is deterministic: no clock, no randomness, no environment reads.
 // The only inputs are the harness batches, so two runs produce identical
@@ -31,15 +34,16 @@ import { execFileSync } from 'node:child_process';
 // ---------------------------------------------------------------- tuning
 const BUY_LAMPORTS = 50_000_000n; // 0.05 SOL per entry
 const MIN_BUY_LAMPORTS = 10_000_000n; // guardrail: round trip >= 0.01 SOL
-const MIN_REAL_SOL_RESERVES = 300_000_000n; // 0.3 SOL of real reserves = traction
+const MIN_REAL_SOL_RESERVES = 12_000_000_000n; // 12 SOL of real reserves = real money in
 const MOMENTUM_RATIO = 1.08; // price must be >= 8% above birth price
-const MIN_BUY_TRADES = 5; // buy trades seen on the curve
-const MIN_DISTINCT_BUYERS = 3; // distinct wallets buying
-const MAX_BUY_AGE_SLOTS = 2400; // only buy coins younger than this
-const TAKE_PROFIT = 1.5; // sell at +50% over cost basis
-const TRAILING_STOP = 0.8; // sell at 20% below the peak since entry
-const STOP_LOSS = 0.7; // sell at -30% under cost basis
-const MAX_HOLD_SLOTS = 7200; // exit at market after this many slots
+const MIN_BUY_TRADES = 10; // buy trades seen on the curve
+const MIN_DISTINCT_BUYERS = 10; // distinct wallets buying
+const MAX_BUY_AGE_SLOTS = 600; // only buy coins younger than this (~4 min)
+const MAX_OPEN_POSITIONS = 3; // at most this many open at once
+const TAKE_PROFIT = 1.3; // sell at +30% over cost basis
+const TRAILING_STOP = 0.9; // sell at 10% below the peak since entry
+const STOP_LOSS = 0.85; // sell at -15% under cost basis
+const MAX_HOLD_SLOTS = 3600; // exit at market after this many slots
 const BUY_SLIPPAGE_BPS = 500;
 const SELL_SLIPPAGE_BPS = 1000;
 
@@ -161,7 +165,16 @@ function watchEvents(state: BotState, batch: Batch): void {
 
 function decideSells(state: BotState): OrderInput[] {
   const orders: OrderInput[] = [];
+  // A sell already sent but not yet filled still counts: sending it again
+  // only earns a rejected duplicate (insufficient_tokens), so skip it.
+  // The old bot re-sent every pending sell each batch — that is where most
+  // of its 200 rejected orders came from.
+  const pendingSells = new Set<string>();
+  for (const p of state.pending.values()) {
+    if (p.order.side === 'sell') pendingSells.add(p.order.mint);
+  }
   for (const [mint, entry] of entries) {
+    if (pendingSells.has(mint)) continue;
     const pos = state.positions.get(mint);
     if (pos === undefined) continue;
     const price = curvePrice(state, mint);
@@ -220,10 +233,18 @@ function decideBuys(state: BotState, freeSlots: number): OrderInput[] {
 }
 
 function onBatch(state: BotState, batch: Batch): OrderInput[] {
+  // A rejected buy never fills, so the coin is free to retry while it is
+  // still young and still meets the signal (a rejection costs nothing).
+  for (const f of batch.fills) {
+    if (f.status === 'rejected' && f.side === 'buy') {
+      const w = watches.get(f.mint);
+      if (w !== undefined) w.pendingBuy = false;
+    }
+  }
   syncEntries(state);
   watchEvents(state, batch);
   const sells = decideSells(state);
-  const maxOpen = state.hello.caps.max_open_positions;
+  const maxOpen = Math.min(MAX_OPEN_POSITIONS, state.hello.caps.max_open_positions);
   const freeSlots = maxOpen - state.committedPositionCount();
   const buys = decideBuys(state, Math.max(0, freeSlots));
   return [...sells, ...buys];
@@ -244,9 +265,11 @@ function onDone(state: BotState, done: Done): void {
 
 const MINT_A = 'A'.repeat(44);
 const MINT_B = 'B'.repeat(44);
-const USER_1 = 'C'.repeat(44);
-const USER_2 = 'D'.repeat(44);
-const USER_3 = 'E'.repeat(44);
+const MINT_C = 'C'.repeat(44);
+const MINT_D = 'D'.repeat(44);
+// Ten distinct buyers, E through N — none of them collides with a mint.
+const USERS = ['E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N'].map((c) => c.repeat(44));
+const USER_1 = USERS[0];
 
 const BIRTH_VSOL = 30_000_000_000n;
 const BIRTH_VTOK = 1_073_000_000_000_000n;
@@ -381,29 +404,39 @@ function realSolFor(priceRatio: number): bigint {
 }
 
 function verifySequence(): void {
-  // MINT_A: fresh coin, 5 buys from 3 distinct wallets, price +22% -> buy.
-  // MINT_B: one sell, price -5% -> never bought.
-  // Then the MINT_A buy fills, price runs to +90% over birth -> take-profit sell.
+  // Three coins each get 10 buys from 10 distinct wallets in their first
+  // 10 slots, with real reserves crossing 12 SOL — all three buys fire in
+  // batch 10 (client_ids o1, o2, o3). MINT_B gets one sell and is never bought.
+  // Batch 11: the three buys fill; A runs to +34% over cost (take-profit
+  // sell o4), C drops to -16% under cost (stop-loss sell o5), D rises to
+  // +8% over cost (no exit yet). Batch 12: the two sells fill; D runs to
+  // +22% over cost (under the +30% take profit, no exit). Batch 13: D pulls
+  // back to 0.90x its peak, still above cost, so the trailing stop fires (o6).
   const state = new BotState(fakeHello());
-  const users = [USER_1, USER_2, USER_3, USER_1, USER_2];
   const batches: Batch[] = [];
   batches.push({
     type: 'batch',
     seq: 0,
     slot: 100,
-    events: [createEvent(MINT_A, 100), createEvent(MINT_B, 100)] as never,
+    events: [
+      createEvent(MINT_A, 100),
+      createEvent(MINT_B, 100),
+      createEvent(MINT_C, 100),
+      createEvent(MINT_D, 100),
+    ] as never,
     marks: [],
     fills: [],
     account: { cash_lamports: '10000000000', positions: [] },
   });
-  for (let i = 1; i <= 5; i++) {
-    const ratio = 1.02 ** (2 * i);
+  for (let i = 1; i <= 10; i++) {
     batches.push({
       type: 'batch',
       seq: i,
       slot: 100 + i,
       events: [
-        tradeEvent(MINT_A, 100 + i, true, users[i - 1], ratio, realSolFor(ratio)),
+        tradeEvent(MINT_A, 100 + i, true, USERS[i - 1], 1.05 ** (2 * i), realSolFor(1.05 ** (2 * i))),
+        tradeEvent(MINT_C, 100 + i, true, USERS[i - 1], 1.04 ** (2 * i), realSolFor(1.04 ** (2 * i))),
+        tradeEvent(MINT_D, 100 + i, true, USERS[i - 1], 1.045 ** (2 * i), realSolFor(1.045 ** (2 * i))),
         ...(i === 1 ? [tradeEvent(MINT_B, 101, false, USER_1, 0.95, 100_000_000n)] : []),
       ] as never,
       marks: [],
@@ -411,49 +444,66 @@ function verifySequence(): void {
       account: { cash_lamports: '10000000000', positions: [] },
     });
   }
-  // Batch 6: the batch-5 buy (client_id o1, first order assigned) fills.
-  // Buy size is capped at 1% of real reserves: realSolFor(1.02^10) lamports.
-  const buySize = (realSolFor(1.02 ** 10) * 100n) / 10000n;
-  const buyTokens = 916_000_000_000n;
-  const buyCost = buySize + 275_760n;
+  // Batch 11: the batch-10 buys (o1, o2, o3) fill at the full 0.05 SOL —
+  // real reserves are 14–19 SOL, so the 1% cap (0.14–0.19 SOL) does not bind.
+  const buyCost = 50_000_000n + 275_760n;
+  const buyTokensA = 674_000_000_000n;
+  const buyTokensC = 816_000_000_000n;
+  const buyTokensD = 741_000_000_000n;
+  const cashAfterBuys = 10_000_000_000n - 3n * buyCost;
   batches.push({
     type: 'batch',
-    seq: 6,
-    slot: 106,
-    events: [tradeEvent(MINT_A, 106, true, USER_3, 1.22, realSolFor(1.22))] as never,
+    seq: 11,
+    slot: 111,
+    events: [
+      tradeEvent(MINT_A, 111, true, USERS[0], 3.58, realSolFor(3.58)),
+      tradeEvent(MINT_C, 111, true, USERS[0], 1.84, realSolFor(1.84)),
+      tradeEvent(MINT_D, 111, true, USERS[0], 2.61, realSolFor(2.61)),
+    ] as never,
     marks: [],
     fills: [
-      {
-        client_id: 'o1',
-        mint: MINT_A,
-        side: 'buy',
-        status: 'filled',
-        reason: null,
-        decided_slot: 105,
-        slot: 106,
-        quote_lamports: buySize.toString(),
-        token_amount: buyTokens.toString(),
-        fee_lamports: '625000',
-        tx_fee_lamports: '105000',
-        fee_fallback: false,
-      },
+      { client_id: 'o1', mint: MINT_A, side: 'buy', status: 'filled', reason: null, decided_slot: 110, slot: 111, quote_lamports: '50000000', token_amount: buyTokensA.toString(), fee_lamports: '625000', tx_fee_lamports: '105000', fee_fallback: false },
+      { client_id: 'o2', mint: MINT_C, side: 'buy', status: 'filled', reason: null, decided_slot: 110, slot: 111, quote_lamports: '50000000', token_amount: buyTokensC.toString(), fee_lamports: '625000', tx_fee_lamports: '105000', fee_fallback: false },
+      { client_id: 'o3', mint: MINT_D, side: 'buy', status: 'filled', reason: null, decided_slot: 110, slot: 111, quote_lamports: '50000000', token_amount: buyTokensD.toString(), fee_lamports: '625000', tx_fee_lamports: '105000', fee_fallback: false },
     ],
     account: {
-      cash_lamports: (10_000_000_000n - buyCost).toString(),
-      positions: [{ mint: MINT_A, token_amount: buyTokens.toString(), cost_lamports: buyCost.toString() }],
+      cash_lamports: cashAfterBuys.toString(),
+      positions: [
+        { mint: MINT_A, token_amount: buyTokensA.toString(), cost_lamports: buyCost.toString() },
+        { mint: MINT_C, token_amount: buyTokensC.toString(), cost_lamports: buyCost.toString() },
+        { mint: MINT_D, token_amount: buyTokensD.toString(), cost_lamports: buyCost.toString() },
+      ],
     },
   });
-  // Batch 7: price runs to +90% over birth -> above the 1.5x take profit.
+  // Batch 12: the A and C sells fill; D runs to 2.96x birth (+22% over its
+  // ~2.43x cost) — under the +30% take profit, so no exit yet.
   batches.push({
     type: 'batch',
-    seq: 7,
-    slot: 107,
-    events: [tradeEvent(MINT_A, 107, true, USER_1, 1.9, realSolFor(1.9))] as never,
+    seq: 12,
+    slot: 112,
+    events: [tradeEvent(MINT_D, 112, true, USERS[0], 2.96, realSolFor(2.96))] as never,
+    marks: [],
+    fills: [
+      { client_id: 'o4', mint: MINT_A, side: 'sell', status: 'filled', reason: null, decided_slot: 111, slot: 112, quote_lamports: '66500000', token_amount: buyTokensA.toString(), fee_lamports: '625000', tx_fee_lamports: '105000', fee_fallback: false },
+      { client_id: 'o5', mint: MINT_C, side: 'sell', status: 'filled', reason: null, decided_slot: 111, slot: 112, quote_lamports: '41400000', token_amount: buyTokensC.toString(), fee_lamports: '625000', tx_fee_lamports: '105000', fee_fallback: false },
+    ],
+    account: {
+      cash_lamports: '9957000000',
+      positions: [{ mint: MINT_D, token_amount: buyTokensD.toString(), cost_lamports: buyCost.toString() }],
+    },
+  });
+  // Batch 13: D pulls back to 2.60x — 0.90x its 2.96x peak, still above cost,
+  // so the trailing stop fires.
+  batches.push({
+    type: 'batch',
+    seq: 13,
+    slot: 113,
+    events: [tradeEvent(MINT_D, 113, false, USERS[0], 2.6, realSolFor(2.6))] as never,
     marks: [],
     fills: [],
     account: {
-      cash_lamports: (10_000_000_000n - buyCost).toString(),
-      positions: [{ mint: MINT_A, token_amount: buyTokens.toString(), cost_lamports: buyCost.toString() }],
+      cash_lamports: '9957000000',
+      positions: [{ mint: MINT_D, token_amount: buyTokensD.toString(), cost_lamports: buyCost.toString() }],
     },
   });
   for (const batch of batches) {
@@ -484,23 +534,31 @@ async function verify(): Promise<number> {
     failures.push('could not parse --verify-seq output as JSON lines');
   }
   const all = lines.flatMap((l) => l.orders.map((o) => ({ seq: l.seq, ...o })));
-  const buyA = all.find((o) => o.side === 'buy' && o.mint === MINT_A);
-  const expectedBuy = ((realSolFor(1.02 ** 10) * 100n) / 10000n).toString();
-  if (buyA === undefined) failures.push('no buy fired for the momentum coin');
-  else if (buyA.quote_lamports !== expectedBuy) {
-    failures.push(`buy size wrong: ${buyA.quote_lamports}, expected ${expectedBuy} (1% of real reserves)`);
+  for (const mint of [MINT_A, MINT_C, MINT_D]) {
+    const buy = all.find((o) => o.side === 'buy' && o.mint === mint);
+    if (buy === undefined) failures.push(`no buy fired for ${mint.slice(0, 4)}`);
+    else if (buy.quote_lamports !== '50000000') {
+      failures.push(`buy size wrong for ${mint.slice(0, 4)}: ${buy.quote_lamports}, expected 50000000 (full 0.05 SOL; 1% cap does not bind)`);
+    } else if (buy.seq !== 10) {
+      failures.push(`buy for ${mint.slice(0, 4)} fired at seq ${buy.seq}, expected 10`);
+    }
   }
-  if (buyA !== undefined && buyA.seq !== 5) failures.push(`buy fired at seq ${buyA.seq}, expected 5`);
   if (all.some((o) => o.mint === MINT_B)) failures.push('dead coin was bought');
   const sellA = all.find((o) => o.side === 'sell' && o.mint === MINT_A);
   if (sellA === undefined) failures.push('no take-profit sell fired');
-  else if (sellA.seq !== 7) failures.push(`sell fired at seq ${sellA.seq}, expected 7`);
+  else if (sellA.seq !== 11) failures.push(`take-profit sell fired at seq ${sellA.seq}, expected 11`);
+  const sellC = all.find((o) => o.side === 'sell' && o.mint === MINT_C);
+  if (sellC === undefined) failures.push('no stop-loss sell fired');
+  else if (sellC.seq !== 11) failures.push(`stop-loss sell fired at seq ${sellC.seq}, expected 11`);
+  const sellD = all.find((o) => o.side === 'sell' && o.mint === MINT_D);
+  if (sellD === undefined) failures.push('no trailing-stop sell fired');
+  else if (sellD.seq !== 13) failures.push(`trailing-stop sell fired at seq ${sellD.seq}, expected 13`);
   if (failures.length > 0) {
     for (const f of failures) console.error(`FAIL: ${f}`);
     return 1;
   }
   console.error(
-    'PASS: determinism, momentum buy (1% of real reserves at seq 5), dead coin skipped, take-profit sell (seq 7)',
+    'PASS: determinism, big-money buys x3 (0.05 SOL at seq 10), dead coin skipped, take-profit sell (seq 11), stop-loss sell (seq 11), trailing-stop sell (seq 13)',
   );
   return 0;
 }
